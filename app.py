@@ -486,26 +486,188 @@ def _find_deno_path() -> str | None:
     return None
 
 
-def _write_youtube_cookies(tmpdir: str) -> str | None:
-    """Write optional YOUTUBE_COOKIES env var (raw or base64 Netscape cookies.txt) to tmpdir."""
+_NETSCAPE_HEADER = "# Netscape HTTP Cookie File"
+_COOKIE_SECRET_FILES = ("/etc/secrets/youtube_cookies.txt", "/etc/secrets/cookies.txt")
+_BOOL = r"(?:TRUE|FALSE)"
+_DOMAIN = r"(?:#HttpOnly_)?\.?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+"
+
+
+def _cookie_line_ok(line: str) -> bool:
+    """True if a line is a valid 7-column Netscape cookie entry."""
+    s = line.rstrip("\r\n")
+    if s.startswith("#HttpOnly_"):
+        s = s[len("#HttpOnly_"):]
+    elif not s.strip() or s.lstrip().startswith("#"):
+        return False
+    return len(s.split("\t")) == 7
+
+
+def _rebuild_flattened_cookies(text: str) -> list[str]:
+    """Rebuild Netscape lines from cookies whose newlines (and maybe tabs) became spaces."""
+    # Collapse spaces/newlines only; tabs must survive for the tab-separated case.
+    flat = re.sub(r"[ \r\n\f\v]+", " ", text).strip()
+    rows: list[str] = []
+    if "\t" in text:
+        # Tabs survived; records are separated by spaces.
+        pat = re.compile(
+            r"(?P<d>" + _DOMAIN + r")\t(?P<sub>" + _BOOL + r")\t(?P<p>[^\t ]*)\t"
+            r"(?P<sec>" + _BOOL + r")\t(?P<exp>\d*)\t(?P<n>[^\t ]*)\t(?P<v>[^\t ]*)",
+            re.IGNORECASE,
+        )
+        for m in pat.finditer(flat):
+            rows.append("\t".join([m["d"], m["sub"].upper(), m["p"] or "/", m["sec"].upper(),
+                                   m["exp"] or "0", m["n"], m["v"]]))
+        return rows
+    # Tabs became spaces too: scan whitespace-separated tokens for record patterns.
+    toks = flat.split(" ")
+    dom_re = re.compile(r"^" + _DOMAIN + r"$", re.IGNORECASE)
+
+    def starts_record(i: int) -> bool:
+        return (
+            i + 3 < len(toks)
+            and bool(dom_re.match(toks[i]))
+            and toks[i + 1].upper() in ("TRUE", "FALSE")
+            and toks[i + 2].startswith("/")
+            and toks[i + 3].upper() in ("TRUE", "FALSE")
+        )
+
+    i = 0
+    while i < len(toks):
+        if not starts_record(i):
+            i += 1
+            continue
+        d, sub, p, sec = toks[i], toks[i + 1].upper(), toks[i + 2], toks[i + 3].upper()
+        j = i + 4
+        exp = "0"
+        if j < len(toks) and toks[j].isdigit():
+            exp = toks[j]
+            j += 1
+        if j >= len(toks):
+            break
+        name = toks[j]
+        j += 1
+        value = ""
+        if j < len(toks) and not starts_record(j):
+            value = toks[j]
+            j += 1
+        rows.append("\t".join([d, sub, p, sec, exp, name, value]))
+        i = j
+    return rows
+
+
+def _normalize_youtube_cookies(raw: str) -> tuple[str | None, bool]:
+    """Turn raw/base64/escaped/flattened cookies text into valid Netscape format.
+
+    Returns (text, repaired). Never logs content.
+    """
     import base64
 
-    raw = os.environ.get("YOUTUBE_COOKIES", "").strip()
-    if not raw:
-        return None
-    text = raw
-    if "Netscape HTTP Cookie File" not in raw and "\t" not in raw:
+    text = raw.strip().lstrip("\ufeff")
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
+    if not text:
+        return None, False
+    repaired = False
+
+    # base64-encoded cookies.txt
+    if "\t" not in text and "Netscape" not in text and "youtube.com" not in text:
+        compact = "".join(text.split())
         try:
-            decoded = base64.b64decode(raw, validate=True).decode("utf-8", "replace")
-            if "\t" in decoded or "youtube.com" in decoded:
-                text = decoded
+            decoded = base64.b64decode(compact + "=" * (-len(compact) % 4), validate=True).decode("utf-8", "replace")
+            if "\t" in decoded or "youtube.com" in decoded or "Netscape" in decoded or "\\n" in decoded:
+                text = decoded.strip().lstrip("\ufeff")
+                repaired = True
         except Exception:
             pass
+
+    # literal escaped newlines / tabs
+    if "\\n" in text or "\\t" in text or "\\r" in text:
+        text = (text.replace("\\r\\n", "\n").replace("\\n", "\n")
+                    .replace("\\r", "\n").replace("\\t", "\t"))
+        repaired = True
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    lines = text.split("\n")
+    good = sum(1 for ln in lines if _cookie_line_ok(ln))
+    if good == 0 and ("youtube.com" in text or "google.com" in text):
+        rows = _rebuild_flattened_cookies(text)
+        if rows:
+            lines = rows
+            repaired = True
+    elif good == 0:
+        return None, repaired
+
+    body = [ln.rstrip() for ln in lines if ln.strip()]
+    body = [ln for ln in body if not ln.startswith("# Netscape HTTP Cookie File")]
+    return "\n".join([_NETSCAPE_HEADER] + body) + "\n", repaired
+
+
+def _write_youtube_cookies(tmpdir: str) -> str | None:
+    """Write optional YouTube cookies (env YOUTUBE_COOKIES or Render Secret File) to tmpdir."""
+    import http.cookiejar
+
+    raw = os.environ.get("YOUTUBE_COOKIES", "").strip()
+    source = "env"
+    if not raw:
+        for path in _COOKIE_SECRET_FILES:
+            try:
+                if os.path.isfile(path):
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        raw = fh.read().strip()
+                    if raw:
+                        source = "secret_file"
+                        break
+            except OSError:
+                continue
+    if not raw:
+        log.info("YouTube cookies: none configured")
+        return None
+
+    text, repaired = _normalize_youtube_cookies(raw)
+    if not text:
+        log.warning("YouTube cookies: source=%s could not be parsed as Netscape cookies", source)
+        return None
     cookie_path = os.path.join(tmpdir, "yt_cookies.txt")
     fd = os.open(cookie_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(text)
+    try:
+        jar = http.cookiejar.MozillaCookieJar(cookie_path)
+        jar.load(ignore_discard=True, ignore_expires=True)
+        entries = len(jar)
+        yt_entries = sum(1 for c in jar if "youtube.com" in (c.domain or ""))
+    except Exception as exc:
+        log.warning("YouTube cookies: source=%s failed to load (%s)", source, type(exc).__name__)
+        return None
+    log.info("YouTube cookies loaded: source=%s entries=%d youtube_entries=%d repaired=%s",
+             source, entries, yt_entries, repaired)
+    if entries == 0:
+        return None
     return cookie_path
+
+
+class _YtdlpLog:
+    """Forward yt-dlp warnings/errors to app logs (cookie contents redacted)."""
+
+    @staticmethod
+    def _clean(msg: Any) -> str:
+        s = " ".join(str(msg).split())
+        if "cookie" in s.lower():
+            s = re.sub(r"'[^']*'|\"[^\"]*\"", "'<redacted>'", s)
+        return s[:300]
+
+    def debug(self, msg: Any) -> None:
+        pass
+
+    def info(self, msg: Any) -> None:
+        pass
+
+    def warning(self, msg: Any) -> None:
+        log.warning("yt-dlp: %s", self._clean(msg))
+
+    def error(self, msg: Any) -> None:
+        log.error("yt-dlp: %s", self._clean(msg))
+
 
 
 def download_video(url: str, tmpdir: str) -> str:
@@ -572,6 +734,8 @@ def download_video(url: str, tmpdir: str) -> str:
         yt_proxy = os.environ.get("YOUTUBE_PROXY", "").strip()
         if yt_proxy:
             base_opts["proxy"] = yt_proxy
+        base_opts["remote_components"] = ["ejs:github"]
+        base_opts["logger"] = _YtdlpLog()
         cookie_file = _write_youtube_cookies(tmpdir)
         if cookie_file:
             base_opts["cookiefile"] = cookie_file
@@ -581,12 +745,21 @@ def download_video(url: str, tmpdir: str) -> str:
     if is_youtube:
         # Try yt-dlp default (tv_samsung + visionos with deno/EJS) first, then alternate clients
         # in case a datacenter IP is blocked on one YouTube Innertube client.
-        schedule: list[tuple[int, str, dict[str, Any] | None]] = [
-            (0, attempts[0], None),
-            (1, attempts[0], {"youtube": {"player_client": ["tv_samsung", "android_vr", "web_safari", "mweb"]}}),
-            (2, attempts[1], {"youtube": {"player_client": ["mediaconnect", "android_vr", "web_embedded"]}}),
-            (3, attempts[1], None),
-        ]
+        if cookie_file:
+            # Logged-in web cookies only work with cookie-supporting web clients.
+            schedule = [
+                (0, attempts[0], {"youtube": {"player_client": ["web", "web_safari"]}}),
+                (1, attempts[0], {"youtube": {"player_client": ["mweb", "tv"]}}),
+                (2, attempts[1], None),
+                (3, attempts[1], {"youtube": {"player_client": ["android_vr", "web_embedded"]}}),
+            ]
+        else:
+            schedule = [
+                (0, attempts[0], None),
+                (1, attempts[0], {"youtube": {"player_client": ["tv_samsung", "android_vr", "web_safari", "mweb"]}}),
+                (2, attempts[1], {"youtube": {"player_client": ["mediaconnect", "android_vr", "web_embedded"]}}),
+                (3, attempts[1], None),
+            ]
     else:
         # TikTok intermittently answers 403 to datacenter IPs; retry a few times with a short pause.
         schedule = [
