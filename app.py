@@ -473,6 +473,41 @@ def _threads_download(url: str, tmpdir: str) -> str | None:
     return None
 
 
+def _find_deno_path() -> str | None:
+    """Locate the deno binary (system PATH or alongside the active Python executable)."""
+    import sys
+
+    found = shutil.which("deno")
+    if found:
+        return found
+    candidate = os.path.join(os.path.dirname(sys.executable), "deno")
+    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        return candidate
+    return None
+
+
+def _write_youtube_cookies(tmpdir: str) -> str | None:
+    """Write optional YOUTUBE_COOKIES env var (raw or base64 Netscape cookies.txt) to tmpdir."""
+    import base64
+
+    raw = os.environ.get("YOUTUBE_COOKIES", "").strip()
+    if not raw:
+        return None
+    text = raw
+    if "Netscape HTTP Cookie File" not in raw and "\t" not in raw:
+        try:
+            decoded = base64.b64decode(raw, validate=True).decode("utf-8", "replace")
+            if "\t" in decoded or "youtube.com" in decoded:
+                text = decoded
+        except Exception:
+            pass
+    cookie_path = os.path.join(tmpdir, "yt_cookies.txt")
+    fd = os.open(cookie_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return cookie_path
+
+
 def download_video(url: str, tmpdir: str) -> str:
     """Blocking download via yt-dlp. Returns path to a Telegram-ready MP4."""
     import yt_dlp
@@ -482,6 +517,11 @@ def download_video(url: str, tmpdir: str) -> str:
     is_threads = (
         host == "threads.net" or host.endswith(".threads.net")
         or host == "threads.com" or host.endswith(".threads.com")
+    )
+    is_youtube = (
+        host == "youtube.com" or host.endswith(".youtube.com")
+        or host == "youtu.be" or host.endswith(".youtu.be")
+        or host == "youtube-nocookie.com" or host.endswith(".youtube-nocookie.com")
     )
 
     if is_threads:
@@ -525,14 +565,43 @@ def download_video(url: str, tmpdir: str) -> str:
         "best[ext=mp4][height<=720][filesize<48M]/best[height<=720]/best[height<=480]/worst",
     ]
 
+    if is_youtube:
+        deno_path = _find_deno_path()
+        if deno_path:
+            base_opts["js_runtimes"] = {"deno": {"path": deno_path}}
+        yt_proxy = os.environ.get("YOUTUBE_PROXY", "").strip()
+        if yt_proxy:
+            base_opts["proxy"] = yt_proxy
+        cookie_file = _write_youtube_cookies(tmpdir)
+        if cookie_file:
+            base_opts["cookiefile"] = cookie_file
+
     last_err: Exception | None = None
     path: str | None = None
-    # TikTok intermittently answers 403 to datacenter IPs; retry a few times with a short pause.
-    schedule = [(0, attempts[0]), (1, attempts[0]), (2, attempts[0]), (3, attempts[1])]
-    for i, fmt in schedule:
+    if is_youtube:
+        # Try yt-dlp default (tv_samsung + visionos with deno/EJS) first, then alternate clients
+        # in case a datacenter IP is blocked on one YouTube Innertube client.
+        schedule: list[tuple[int, str, dict[str, Any] | None]] = [
+            (0, attempts[0], None),
+            (1, attempts[0], {"youtube": {"player_client": ["tv_samsung", "android_vr", "web_safari", "mweb"]}}),
+            (2, attempts[1], {"youtube": {"player_client": ["mediaconnect", "android_vr", "web_embedded"]}}),
+            (3, attempts[1], None),
+        ]
+    else:
+        # TikTok intermittently answers 403 to datacenter IPs; retry a few times with a short pause.
+        schedule = [
+            (0, attempts[0], None),
+            (1, attempts[0], None),
+            (2, attempts[0], None),
+            (3, attempts[1], None),
+        ]
+
+    for i, fmt, extractor_args in schedule:
         if i:
             time.sleep(1.5 * i)
         opts = dict(base_opts, format=fmt)
+        if extractor_args:
+            opts["extractor_args"] = extractor_args
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False)
@@ -552,8 +621,11 @@ def download_video(url: str, tmpdir: str) -> str:
             raise
         except Exception as exc:
             last_err = exc
-            log.info("download attempt %d failed: %s", i + 1, type(exc).__name__)
+            reason = " ".join(str(exc).split())[:180]
+            log.info("download attempt %d failed: %s: %s", i + 1, type(exc).__name__, reason)
             for name in os.listdir(tmpdir):
+                if name == "yt_cookies.txt":
+                    continue
                 try:
                     os.remove(os.path.join(tmpdir, name))
                 except OSError:
