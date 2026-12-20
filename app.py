@@ -1364,3 +1364,57 @@ async def webhook(request: Request) -> JSONResponse:
         _background_tasks.add(task)
         task.add_done_callback(_background_tasks.discard)
     return JSONResponse({"ok": True})
+
+
+# ---------------------------------------------------------------- YouTube region diagnostic (read-only, no secrets exposed)
+def _yt_check_sync() -> dict[str, Any]:
+    import urllib.error
+    import urllib.request
+
+    out: dict[str, Any] = {}
+    try:
+        out["region"] = os.environ.get("RENDER_REGION", "") or "unknown"
+    except Exception:
+        pass
+    url = "https://www.youtube.com/watch?v=PHiNtAjjCNU"
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    web: dict[str, Any] = {}
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = resp.read(3_000_000).decode("utf-8", "replace")
+            web["status"] = resp.status
+            web["has_player_response"] = "ytInitialPlayerResponse" in body
+    except urllib.error.HTTPError as exc:
+        web["status"] = exc.code
+        web["has_player_response"] = False
+    except Exception as exc:
+        web["status"] = None
+        web["error"] = f"{type(exc).__name__}: {' '.join(str(exc).split())}"[:180]
+    out["webpage"] = web
+
+    import yt_dlp
+    opts: dict[str, Any] = {"quiet": True, "no_warnings": True, "noprogress": True,
+                            "skip_download": True, "noplaylist": True, "socket_timeout": 20, "retries": 1}
+    deno_path = _find_deno_path()
+    if deno_path:
+        opts["js_runtimes"] = {"deno": {"path": deno_path}}
+    yres: dict[str, Any] = {}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        yres["ok"] = bool(info and info.get("id"))
+        if yres["ok"]:
+            yres["title"] = str(info.get("title", ""))[:80]
+    except Exception as exc:
+        yres["ok"] = False
+        yres["error"] = " ".join(str(exc).split())[:180]
+    out["yt_dlp"] = yres
+    return out
+
+
+@app.get("/yt-check")
+async def yt_check() -> dict[str, Any]:
+    return await asyncio.to_thread(_yt_check_sync)
