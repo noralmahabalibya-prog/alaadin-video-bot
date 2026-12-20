@@ -1396,21 +1396,54 @@ def _yt_check_sync() -> dict[str, Any]:
     out["webpage"] = web
 
     import yt_dlp
-    opts: dict[str, Any] = {"quiet": True, "no_warnings": True, "noprogress": True,
-                            "skip_download": True, "noplaylist": True, "socket_timeout": 20, "retries": 1}
-    deno_path = _find_deno_path()
-    if deno_path:
-        opts["js_runtimes"] = {"deno": {"path": deno_path}}
+    import http.cookiejar
+
     yres: dict[str, Any] = {}
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-        yres["ok"] = bool(info and info.get("id"))
-        if yres["ok"]:
-            yres["title"] = str(info.get("title", ""))[:80]
-    except Exception as exc:
-        yres["ok"] = False
-        yres["error"] = " ".join(str(exc).split())[:180]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cookie_file = _write_youtube_cookies(tmpdir)
+        entries = 0
+        if cookie_file:
+            try:
+                jar = http.cookiejar.MozillaCookieJar(cookie_file)
+                jar.load(ignore_discard=True, ignore_expires=True)
+                entries = len(jar)
+            except Exception:
+                entries = 0
+        out["has_cookies"] = bool(cookie_file)
+        out["cookie_entries"] = entries
+
+        opts: dict[str, Any] = {"quiet": True, "no_warnings": True, "noprogress": True,
+                                "skip_download": True, "noplaylist": True, "socket_timeout": 20, "retries": 1}
+        deno_path = _find_deno_path()
+        if deno_path:
+            opts["js_runtimes"] = {"deno": {"path": deno_path}}
+        yt_proxy = os.environ.get("YOUTUBE_PROXY", "").strip()
+        if yt_proxy:
+            opts["proxy"] = yt_proxy
+        opts["remote_components"] = ["ejs:github"]
+        if cookie_file:
+            opts["cookiefile"] = cookie_file
+            opts["extractor_args"] = {"youtube": {"player_client": ["web", "web_safari"]}}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if info and info.get("_type") == "playlist":
+                entries_list = [e for e in (info.get("entries") or []) if e]
+                info = entries_list[0] if entries_list else None
+            fmts = (info or {}).get("formats") or []
+            yres["ok"] = bool(info and info.get("id"))
+            if yres["ok"]:
+                yres["title"] = str(info.get("title", ""))[:80]
+            yres["formats_count"] = len(fmts)
+            yres["video_formats"] = sum(1 for f in fmts if f.get("vcodec") not in (None, "none"))
+            yres["audio_formats"] = sum(1 for f in fmts if f.get("acodec") not in (None, "none"))
+        except Exception as exc:
+            yres["ok"] = False
+            yres["formats_count"] = 0
+            msg = " ".join(str(exc).split())
+            if cookie_file:
+                msg = msg.replace(cookie_file, "<cookiefile>")
+            yres["error"] = msg[:180]
     out["yt_dlp"] = yres
     return out
 
