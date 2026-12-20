@@ -178,8 +178,10 @@ async def tg_call(client: httpx.AsyncClient, method: str, data: dict[str, Any],
 
 
 async def send_text(client: httpx.AsyncClient, chat_id: int, text: str,
-                    reply_to: int | None = None) -> dict | None:
+                    reply_to: int | None = None, reply_markup: dict | None = None) -> dict | None:
     data: dict[str, Any] = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if reply_markup:
+        data["reply_markup"] = reply_markup
     if reply_to:
         data["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
     return await tg_call(client, "sendMessage", data)
@@ -574,8 +576,369 @@ def download_video(url: str, tmpdir: str) -> str:
     return ready
 
 
+# ---------------------------------------------------------------- Storage (SQLite)
+import sqlite3
+from datetime import datetime, timedelta, timezone
+
+DATA_DB_PATH = os.environ.get("DATA_DB_PATH", "/tmp/tg_video_bot.sqlite3").strip() or "/tmp/tg_video_bot.sqlite3"
+ENV_FORCE_SUB_CHANNEL = os.environ.get("FORCE_SUB_CHANNEL", "").strip()
+ENV_SPONSOR_TEXT = os.environ.get("SPONSOR_TEXT", "").strip()
+ADMIN_IDS: set[int] = set()
+for _part in os.environ.get("ADMIN_USER_ID", "").replace(" ", "").split(","):
+    if _part.lstrip("-").isdigit():
+        ADMIN_IDS.add(int(_part))
+
+_db_lock = __import__("threading").Lock()
+
+
+def _db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DATA_DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    try:
+        with _db_lock, _db() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS users(
+                    user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT,
+                    joined_at TEXT, last_seen TEXT, downloads_count INTEGER DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS downloads(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, platform TEXT, created_at TEXT);
+                CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+                """
+            )
+    except Exception as exc:
+        log.warning("init_db failed: %s", type(exc).__name__)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def track_user(user: dict[str, Any] | None) -> None:
+    if not isinstance(user, dict) or not isinstance(user.get("id"), int) or user.get("is_bot"):
+        return
+    try:
+        now = _now()
+        with _db_lock, _db() as conn:
+            conn.execute(
+                """INSERT INTO users(user_id, username, first_name, joined_at, last_seen)
+                   VALUES(?, ?, ?, ?, ?)
+                   ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,
+                     first_name=excluded.first_name, last_seen=excluded.last_seen""",
+                (user["id"], user.get("username"), user.get("first_name"), now, now),
+            )
+    except Exception as exc:
+        log.warning("track_user failed: %s", type(exc).__name__)
+
+
+def record_download(user_id: int | None, platform: str) -> None:
+    try:
+        with _db_lock, _db() as conn:
+            conn.execute("INSERT INTO downloads(user_id, platform, created_at) VALUES(?, ?, ?)",
+                         (user_id, platform, _now()))
+            if user_id is not None:
+                conn.execute("UPDATE users SET downloads_count = downloads_count + 1 WHERE user_id = ?", (user_id,))
+    except Exception as exc:
+        log.warning("record_download failed: %s", type(exc).__name__)
+
+
+def get_setting(key: str, default: str) -> str:
+    try:
+        with _db_lock, _db() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return default if row is None else (row["value"] or "")
+    except Exception as exc:
+        log.warning("get_setting failed: %s", type(exc).__name__)
+        return default
+
+
+def set_setting(key: str, value: str) -> None:
+    with _db_lock, _db() as conn:
+        conn.execute("INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                     (key, value))
+
+
+def current_channel() -> str:
+    return get_setting("force_sub_channel", ENV_FORCE_SUB_CHANNEL).strip()
+
+
+def current_sponsor() -> str:
+    return get_setting("sponsor_text", ENV_SPONSOR_TEXT).strip()
+
+
+def all_user_ids() -> list[int]:
+    with _db_lock, _db() as conn:
+        return [r["user_id"] for r in conn.execute("SELECT user_id FROM users").fetchall()]
+
+
+def stats_snapshot() -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    day_ago = (now - timedelta(hours=24)).isoformat(timespec="seconds")
+    # "today" in Libya time (UTC+2)
+    libya = timezone(timedelta(hours=2))
+    today_start = datetime.now(libya).replace(hour=0, minute=0, second=0, microsecond=0) \
+        .astimezone(timezone.utc).isoformat(timespec="seconds")
+    with _db_lock, _db() as conn:
+        q = lambda sql, *a: conn.execute(sql, a).fetchone()[0]
+        out = {
+            "users": q("SELECT COUNT(*) FROM users"),
+            "active_24h": q("SELECT COUNT(*) FROM users WHERE last_seen >= ?", day_ago),
+            "downloads": q("SELECT COUNT(*) FROM downloads"),
+            "downloads_today": q("SELECT COUNT(*) FROM downloads WHERE created_at >= ?", today_start),
+            "by_platform": {r["platform"]: r["n"] for r in conn.execute(
+                "SELECT platform, COUNT(*) AS n FROM downloads GROUP BY platform ORDER BY n DESC").fetchall()},
+        }
+    return out
+
+
+def platform_of(url: str) -> str:
+    host = (urlsplit(url).hostname or "").lower()
+    table = [
+        (("x.com", "twitter.com", "t.co"), "X"),
+        (("tiktok.com",), "TikTok"),
+        (("instagram.com", "instagr.am"), "Instagram"),
+        (("threads.net", "threads.com"), "Threads"),
+        (("youtube.com", "youtu.be", "youtube-nocookie.com"), "YouTube"),
+        (("facebook.com", "fb.watch", "fb.com"), "Facebook"),
+        (("reddit.com", "redd.it"), "Reddit"),
+    ]
+    for domains, name in table:
+        if any(host == d or host.endswith("." + d) for d in domains):
+            return name
+    return "Other"
+
+
+def is_admin(user_id: int | None) -> bool:
+    return user_id is not None and user_id in ADMIN_IDS
+
+
+def normalize_channel(raw: str) -> str | None:
+    c = raw.strip()
+    for pre in ("https://t.me/", "http://t.me/", "t.me/", "https://telegram.me/"):
+        if c.lower().startswith(pre):
+            c = c[len(pre):]
+            break
+    c = c.strip("/").split("/")[0].split("?")[0]
+    if c.lstrip("-").isdigit():
+        return c  # numeric channel id (-100...)
+    c = c.lstrip("@")
+    if re.fullmatch(r"[A-Za-z0-9_]{4,64}", c):
+        return "@" + c
+    return None
+
+
 # ---------------------------------------------------------------- Update handling
+FORCE_SUB_TEXT = (
+    "🔒 للاستفادة من البوت، اشترك أولاً في قناتنا 👇\n\n"
+    "بعد الاشتراك اضغط «✅ تحققت من الاشتراك» ثم أرسل رابط الفيديو مرة أخرى."
+)
+SUB_OK_TEXT = "✅ تم التحقق من اشتراكك! أرسل لي الآن رابط أي فيديو 🎬"
+SUB_NOT_YET = "❌ لم يتم العثور على اشتراكك في القناة بعد. اشترك ثم حاول مرة أخرى."
+ADMIN_ONLY = "هذا الأمر خاص بمشرف البوت فقط."
+CAPTION_LIMIT = 1024
+
+ADMIN_COMMANDS = (
+    "/admin - لوحة التحكم\n"
+    "/stats - الإحصائيات\n"
+    "/setchannel @channel - تفعيل الاشتراك الإجباري\n"
+    "/clearchannel - إيقاف الاشتراك الإجباري\n"
+    "/setad <النص> - تفعيل الإعلان تحت الفيديو\n"
+    "/clearad - إيقاف الإعلان\n"
+    "/broadcast <النص> - إرسال رسالة لكل المستخدمين\n"
+    "/myid - عرض معرّفك"
+)
+
+
+async def tg_call_full(client: httpx.AsyncClient, method: str, data: dict[str, Any],
+                       timeout: float = 20) -> tuple[bool, Any, str]:
+    """Like tg_call but also reports failures, so callers can distinguish 'not member' from API errors."""
+    try:
+        resp = await client.post(_api(method), json=data, timeout=timeout)
+        body = resp.json()
+        return bool(body.get("ok")), body.get("result"), str(body.get("description", ""))
+    except Exception as exc:
+        return False, None, type(exc).__name__
+
+
+def _member_ok(member: Any) -> bool:
+    if not isinstance(member, dict):
+        return False
+    status = member.get("status")
+    if status in ("creator", "administrator", "member"):
+        return True
+    return status == "restricted" and bool(member.get("is_member"))
+
+
+async def is_subscribed(client: httpx.AsyncClient, channel: str, user_id: int) -> bool:
+    """True if subscribed. Fails open (returns True) if Telegram reports an API/permission error."""
+    chat_id: Any = int(channel) if channel.lstrip("-").isdigit() else channel
+    ok, result, desc = await tg_call_full(client, "getChatMember", {"chat_id": chat_id, "user_id": user_id})
+    if ok:
+        return _member_ok(result)
+    low = desc.lower()
+    if "user not found" in low or "participant_id_invalid" in low or "member not found" in low:
+        return False
+    log.warning("getChatMember failed for %s (fail-open, allowing download): %s", channel, desc[:150])
+    return True
+
+
+async def channel_link(client: httpx.AsyncClient, channel: str) -> str | None:
+    if not channel.lstrip("-").isdigit():
+        return "https://t.me/" + channel.lstrip("@")
+    ok, result, _ = await tg_call_full(client, "getChat", {"chat_id": int(channel)})
+    if ok and isinstance(result, dict):
+        if result.get("username"):
+            return "https://t.me/" + result["username"]
+        if result.get("invite_link"):
+            return result["invite_link"]
+    return None
+
+
+async def force_sub_keyboard(client: httpx.AsyncClient, channel: str) -> dict:
+    rows: list[list[dict[str, str]]] = []
+    link = await channel_link(client, channel)
+    if link:
+        rows.append([{"text": "📢 اشترك في القناة", "url": link}])
+    rows.append([{"text": "✅ تحققت من الاشتراك", "callback_data": "check_sub"}])
+    return {"inline_keyboard": rows}
+
+
+def with_sponsor(caption: str | None) -> str | None:
+    sponsor = current_sponsor()
+    if not sponsor:
+        return caption
+    base = caption or ""
+    room = CAPTION_LIMIT - (len(base) + 2 if base else 0)
+    if room <= 0:
+        return base[:CAPTION_LIMIT]
+    return (base + "\n\n" + sponsor[:room]) if base else sponsor[:CAPTION_LIMIT]
+
+
+async def handle_callback(cq: dict[str, Any]) -> None:
+    cq_id = cq.get("id")
+    user = cq.get("from") or {}
+    user_id = user.get("id")
+    msg = cq.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    async with httpx.AsyncClient() as client:
+        await asyncio.to_thread(track_user, user)
+        if cq.get("data") != "check_sub" or user_id is None:
+            if cq_id:
+                await tg_call(client, "answerCallbackQuery", {"callback_query_id": cq_id})
+            return
+        channel = await asyncio.to_thread(current_channel)
+        ok = True if not channel else await is_subscribed(client, channel, user_id)
+        if ok:
+            await tg_call(client, "answerCallbackQuery", {"callback_query_id": cq_id, "text": "تم التحقق ✅"})
+            if chat_id is not None:
+                await send_text(client, chat_id, SUB_OK_TEXT)
+                if msg.get("message_id"):
+                    await delete_message(client, chat_id, msg.get("message_id"))
+        else:
+            await tg_call(client, "answerCallbackQuery",
+                          {"callback_query_id": cq_id, "text": SUB_NOT_YET, "show_alert": True})
+
+
+def _cmd(text: str) -> tuple[str, str]:
+    parts = text.strip().split(None, 1)
+    if not parts:
+        return "", ""
+    cmd = parts[0].lower().split("@", 1)[0]
+    return cmd, (parts[1].strip() if len(parts) > 1 else "")
+
+
+async def run_broadcast(admin_chat_id: int, text: str) -> None:
+    ids = await asyncio.to_thread(all_user_ids)
+    sent = failed = 0
+    async with httpx.AsyncClient() as client:
+        for uid in ids:
+            ok, _, desc = await tg_call_full(client, "sendMessage",
+                                             {"chat_id": uid, "text": text, "disable_web_page_preview": True})
+            if ok:
+                sent += 1
+            else:
+                failed += 1
+                if "retry after" in desc.lower():
+                    m = re.search(r"retry after (\d+)", desc.lower())
+                    await asyncio.sleep(min(int(m.group(1)) if m else 5, 60))
+            await asyncio.sleep(0.05)
+        await send_text(client, admin_chat_id, f"📣 انتهى البث.\nتم الإرسال إلى {sent} | فشل {failed}")
+
+
+async def handle_admin_command(client: httpx.AsyncClient, chat_id: int, user_id: int | None,
+                               cmd: str, arg: str) -> bool:
+    """Returns True if cmd was an admin command (handled)."""
+    admin_cmds = {"/admin", "/stats", "/setchannel", "/clearchannel", "/setad", "/clearad", "/broadcast"}
+    if cmd not in admin_cmds:
+        return False
+    if not is_admin(user_id):
+        await send_text(client, chat_id, ADMIN_ONLY)
+        return True
+
+    if cmd == "/admin":
+        st = await asyncio.to_thread(stats_snapshot)
+        ch = await asyncio.to_thread(current_channel)
+        ad = await asyncio.to_thread(current_sponsor)
+        await send_text(client, chat_id, (
+            "🛠 لوحة تحكم البوت\n\n"
+            f"📢 الاشتراك الإجباري: {ch or 'غير مفعّل'}\n"
+            f"📝 الإعلان تحت الفيديو: {ad or 'غير مفعّل'}\n"
+            f"👥 إجمالي المستخدمين: {st['users']}\n"
+            f"⬇️ إجمالي التحميلات: {st['downloads']}\n\n"
+            "الأوامر:\n" + ADMIN_COMMANDS
+        ))
+    elif cmd == "/stats":
+        st = await asyncio.to_thread(stats_snapshot)
+        lines = [f"• {p}: {n}" for p, n in st["by_platform"].items()] or ["• لا توجد تحميلات بعد"]
+        await send_text(client, chat_id, (
+            "📊 إحصائيات البوت\n\n"
+            f"👥 إجمالي المستخدمين: {st['users']}\n"
+            f"🟢 نشطون خلال 24 ساعة: {st['active_24h']}\n"
+            f"⬇️ إجمالي التحميلات: {st['downloads']}\n"
+            f"📅 تحميلات اليوم: {st['downloads_today']}\n\n"
+            "حسب المنصة:\n" + "\n".join(lines)
+        ))
+    elif cmd == "/setchannel":
+        ch = normalize_channel(arg) if arg else None
+        if not ch:
+            await send_text(client, chat_id, "الاستخدام: /setchannel @channel")
+        else:
+            await asyncio.to_thread(set_setting, "force_sub_channel", ch)
+            await send_text(client, chat_id,
+                            f"✅ تم تفعيل الاشتراك الإجباري في {ch}\n"
+                            "تأكد أن البوت مشرف (Admin) في القناة حتى يقدر يتحقق من الاشتراك.")
+    elif cmd == "/clearchannel":
+        await asyncio.to_thread(set_setting, "force_sub_channel", "")
+        await send_text(client, chat_id, "✅ تم إيقاف الاشتراك الإجباري.")
+    elif cmd == "/setad":
+        if not arg:
+            await send_text(client, chat_id, "الاستخدام: /setad نص الإعلان")
+        else:
+            await asyncio.to_thread(set_setting, "sponsor_text", arg[:CAPTION_LIMIT])
+            await send_text(client, chat_id, "✅ تم تفعيل الإعلان، وسيظهر تحت كل فيديو.")
+    elif cmd == "/clearad":
+        await asyncio.to_thread(set_setting, "sponsor_text", "")
+        await send_text(client, chat_id, "✅ تم إيقاف الإعلان.")
+    elif cmd == "/broadcast":
+        if not arg:
+            await send_text(client, chat_id, "الاستخدام: /broadcast نص الرسالة")
+        else:
+            await send_text(client, chat_id, "📣 بدأ إرسال الرسالة لكل المستخدمين...")
+            task = asyncio.create_task(run_broadcast(chat_id, arg))
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
+    return True
+
+
 async def handle_update(update: dict[str, Any]) -> None:
+    if isinstance(update.get("callback_query"), dict):
+        await handle_callback(update["callback_query"])
+        return
+
     message = update.get("message") or update.get("channel_post")
     if not isinstance(message, dict):
         return
@@ -585,11 +948,22 @@ async def handle_update(update: dict[str, Any]) -> None:
         return
     msg_id = message.get("message_id")
     text = message.get("text") or message.get("caption") or ""
+    sender = message.get("from") if isinstance(message.get("from"), dict) else None
+    user_id = sender.get("id") if sender else (chat_id if chat.get("type") == "private" else None)
+    if chat.get("type", "private") == "private":
+        await asyncio.to_thread(track_user, sender or {"id": chat_id})
 
     async with httpx.AsyncClient() as client:
         stripped = text.strip()
-        if stripped.startswith("/start") or stripped.startswith("/help"):
+        cmd, arg = _cmd(stripped) if stripped.startswith("/") else ("", "")
+
+        if cmd in ("/start", "/help"):
             await send_text(client, chat_id, WELCOME)
+            return
+        if cmd == "/myid":
+            await send_text(client, chat_id, f"معرّفك هو: {user_id if user_id is not None else chat_id}")
+            return
+        if cmd and await handle_admin_command(client, chat_id, user_id, cmd, arg):
             return
 
         url = extract_url(text)
@@ -600,6 +974,13 @@ async def handle_update(update: dict[str, Any]) -> None:
         if not await asyncio.to_thread(validate_url, url):
             await send_text(client, chat_id, BAD_LINK, msg_id)
             return
+
+        channel = await asyncio.to_thread(current_channel)
+        if channel and not is_admin(user_id) and user_id is not None:
+            if not await is_subscribed(client, channel, user_id):
+                await send_text(client, chat_id, FORCE_SUB_TEXT, msg_id,
+                                reply_markup=await force_sub_keyboard(client, channel))
+                return
 
         status = await send_text(client, chat_id, STATUS, msg_id)
         status_id = status.get("message_id") if isinstance(status, dict) else None
@@ -627,7 +1008,10 @@ async def handle_update(update: dict[str, Any]) -> None:
                     return
 
                 info = await asyncio.to_thread(_probe, path)
+                caption = await asyncio.to_thread(with_sponsor, None)
                 data: dict[str, Any] = {"chat_id": str(chat_id), "supports_streaming": "true"}
+                if caption:
+                    data["caption"] = caption
                 if msg_id:
                     data["reply_parameters"] = json.dumps(
                         {"message_id": msg_id, "allow_sending_without_reply": True})
@@ -645,13 +1029,18 @@ async def handle_update(update: dict[str, Any]) -> None:
                     )
                 if result is None:
                     # Some files are rejected as video; try sending as a document.
+                    doc_data: dict[str, Any] = {"chat_id": str(chat_id)}
+                    if caption:
+                        doc_data["caption"] = caption
                     with open(path, "rb") as fh:
                         result = await tg_call(
-                            client, "sendDocument", {"chat_id": str(chat_id)},
+                            client, "sendDocument", doc_data,
                             files={"document": ("video.mp4", fh, "video/mp4")},
                             timeout=180,
                         )
-                if result is None:
+                if result is not None:
+                    await asyncio.to_thread(record_download, user_id, platform_of(url))
+                else:
                     await send_text(client, chat_id, UPLOAD_FAILED, msg_id)
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
@@ -681,7 +1070,7 @@ async def setup_webhook() -> None:
     payload: dict[str, Any] = {
         "url": f"{base}/webhook",
         "drop_pending_updates": False,
-        "allowed_updates": ["message", "channel_post"],
+        "allowed_updates": ["message", "channel_post", "callback_query"],
     }
     if WEBHOOK_SECRET:
         payload["secret_token"] = WEBHOOK_SECRET
@@ -695,6 +1084,7 @@ async def setup_webhook() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    init_db()
     await setup_webhook()
     yield
     for t in list(_background_tasks):

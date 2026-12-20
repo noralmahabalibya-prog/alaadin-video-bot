@@ -17,6 +17,10 @@
 | `WEBHOOK_SECRET` | سر يتحقق منه البوت في ترويسة `X-Telegram-Bot-Api-Secret-Token` (يولّده Render تلقائياً) |
 | `WEBHOOK_URL` | اختياري: رابط الخدمة العام إذا لم تكن على Render |
 | `RENDER_EXTERNAL_URL` | يضبطه Render تلقائياً |
+| `ADMIN_USER_ID` | معرّف (أو معرّفات مفصولة بفاصلة) مشرف البوت لأوامر `/admin` و`/stats` و`/broadcast` وغيرها |
+| `FORCE_SUB_CHANNEL` | اختياري: قناة الاشتراك الإجباري مثل `@mychannel` (يجب أن يكون البوت مشرفاً فيها) |
+| `SPONSOR_TEXT` | اختياري: نص إعلاني يظهر تحت كل فيديو |
+| `DATA_DB_PATH` | اختياري: مسار قاعدة SQLite (افتراضياً `/tmp/tg_video_bot.sqlite3`) |
 | `PORT` | يضبطه Render تلقائياً (افتراضياً 10000) |
 
 ## النشر على Render
@@ -43,3 +47,13 @@ uvicorn app:app --host 0.0.0.0 --port 10000
 
 - `/start` أو `/help`: رسالة الترحيب.
 - أرسل أي رابط فيديو، ويرد البوت بالفيديو.
+
+## أوامر المشرف
+
+- `/myid`: يعرض معرّفك الرقمي (للجميع).
+- `/admin`: لوحة التحكم. `/stats`: الإحصائيات.
+- `/setchannel @channel` و`/clearchannel`: الاشتراك الإجباري.
+- `/setad <النص>` و`/clearad`: الإعلان تحت الفيديو.
+- `/broadcast <النص>`: رسالة لكل المستخدمين.
+
+ملاحظة: قاعدة البيانات على خطة Render المجانية مؤقتة وتُمسح عند إعادة النشر أو السكون، لذلك استخدم `FORCE_SUB_CHANNEL` و`SPONSOR_TEXT` كقيم ثابتة.
