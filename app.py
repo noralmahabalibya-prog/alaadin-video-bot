@@ -48,12 +48,13 @@ WELCOME = (
     "• X (تويتر)\n"
     "• تيك توك (بدون علامة مائية)\n"
     "• إنستغرام\n"
+    "• ثريدز (Threads)\n"
     "• يوتيوب\n\n"
     "طريقة الاستخدام سهلة جداً: فقط أرسل لي رابط أي فيديو وأنا أرجّعه لك هنا ✨"
 )
 HELP = WELCOME
-ASK_LINK = "أرسل لي رابط فيديو من فضلك 🙏\nمثال: https://x.com/... أو رابط تيك توك أو إنستغرام أو يوتيوب."
-BAD_LINK = "عذراً، هذا الرابط غير مدعوم أو غير صالح 😕\nأرسل رابط فيديو من X أو تيك توك أو إنستغرام أو يوتيوب."
+ASK_LINK = "أرسل لي رابط فيديو من فضلك 🙏\nمثال: https://x.com/... أو رابط تيك توك أو إنستغرام أو ثريدز أو يوتيوب."
+BAD_LINK = "عذراً، هذا الرابط غير مدعوم أو غير صالح 😕\nأرسل رابط فيديو من X أو تيك توك أو إنستغرام أو ثريدز أو يوتيوب."
 STATUS = "⏳ جاري تحميل الفيديو..."
 TOO_BIG = (
     "عذراً، حجم هذا الفيديو أكبر من حد تيليجرام للبوتات (50 ميغابايت) حتى بعد محاولة ضغطه 😕\n"
@@ -74,6 +75,7 @@ ALLOWED_DOMAINS = (
     "x.com", "twitter.com", "t.co",
     "tiktok.com",
     "instagram.com", "instagr.am",
+    "threads.net", "threads.com",
     "youtube.com", "youtu.be", "youtube-nocookie.com",
     "facebook.com", "fb.watch", "fb.com",
     "reddit.com", "redd.it",
@@ -351,12 +353,146 @@ def _tiktok_fallback(url: str, tmpdir: str) -> str | None:
         return None
 
 
+def _threads_download(url: str, tmpdir: str) -> str | None:
+    """Download a public Threads video by extracting video_versions from Threads SSR JSON."""
+    import html as html_mod
+    import urllib.request
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Sec-Fetch-Mode": "navigate",
+    }
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            final_url = resp.geturl()
+            final_host = (urlsplit(final_url).hostname or "").lower()
+            if not (
+                final_host == "threads.net" or final_host.endswith(".threads.net")
+                or final_host == "threads.com" or final_host.endswith(".threads.com")
+            ):
+                return None
+            page = resp.read(5 * MB).decode("utf-8", "replace")
+    except Exception as exc:
+        log.info("threads page fetch failed: %s", type(exc).__name__)
+        return None
+
+    m = re.search(r"/(?:post|t)/([A-Za-z0-9_-]+)", final_url) or re.search(r"/(?:post|t)/([A-Za-z0-9_-]+)", url)
+    target_code = m.group(1) if m else None
+
+    matched_versions: list[dict[str, Any]] = []
+    any_versions: list[dict[str, Any]] = []
+
+    def walk(obj: Any, code: str | None = None) -> None:
+        if isinstance(obj, dict):
+            cur_code = obj.get("code") if isinstance(obj.get("code"), str) else code
+            vv = obj.get("video_versions")
+            if isinstance(vv, list) and vv:
+                items = [x for x in vv if isinstance(x, dict) and isinstance(x.get("url"), str)]
+                if items:
+                    if target_code and cur_code == target_code:
+                        matched_versions.extend(items)
+                    elif not target_code:
+                        any_versions.extend(items)
+            for v in obj.values():
+                walk(v, cur_code)
+        elif isinstance(obj, list):
+            for item in obj:
+                walk(item, code)
+
+    for script in re.findall(r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', page, re.S):
+        if "video_versions" not in script:
+            continue
+        try:
+            walk(json.loads(script))
+        except Exception:
+            continue
+
+    candidates_objs = matched_versions or any_versions
+    # Deduplicate while preferring higher resolution (width*height) then original order.
+    seen_urls: set[str] = set()
+    candidate_urls: list[str] = []
+    for item in sorted(
+        candidates_objs,
+        key=lambda x: ((x.get("width") or 0) * (x.get("height") or 0)),
+        reverse=True,
+    ):
+        u = item.get("url")
+        if u and u not in seen_urls:
+            seen_urls.add(u)
+            candidate_urls.append(u)
+
+    # Secondary fallback: og:video meta tag (always refers to the main post)
+    for meta in re.findall(r'<meta[^>]+property="og:video(?::secure_url)?"[^>]+content="([^"]+)"', page, re.I):
+        u = html_mod.unescape(meta)
+        if u and u not in seen_urls:
+            seen_urls.add(u)
+            candidate_urls.append(u)
+
+    for link in candidate_urls:
+        host = (urlsplit(link).hostname or "").lower()
+        if not host or not (
+            host == "cdninstagram.com" or host.endswith(".cdninstagram.com")
+            or host == "fbcdn.net" or host.endswith(".fbcdn.net")
+            or host == "threads.net" or host.endswith(".threads.net")
+            or host == "threads.com" or host.endswith(".threads.com")
+        ):
+            continue
+        try:
+            infos = socket.getaddrinfo(host, None)
+            if not infos or not all(_is_public_ip(i[4][0]) for i in infos):
+                continue
+        except socket.gaierror:
+            continue
+        out = os.path.join(tmpdir, "threads.mp4")
+        try:
+            req = urllib.request.Request(link, headers={"User-Agent": headers["User-Agent"],
+                                                        "Referer": "https://www.threads.com/"})
+            with urllib.request.urlopen(req, timeout=90) as resp, open(out, "wb") as fh:
+                total = 0
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > 200 * MB:
+                        raise OSError("too large")
+                    fh.write(chunk)
+            if os.path.getsize(out) > 10 * 1024:
+                log.info("threads download succeeded")
+                return out
+        except Exception as exc:
+            log.info("threads video download failed: %s", type(exc).__name__)
+    return None
+
+
 def download_video(url: str, tmpdir: str) -> str:
     """Blocking download via yt-dlp. Returns path to a Telegram-ready MP4."""
     import yt_dlp
 
     host = (urlsplit(url).hostname or "").lower()
     is_tiktok = host == "tiktok.com" or host.endswith(".tiktok.com")
+    is_threads = (
+        host == "threads.net" or host.endswith(".threads.net")
+        or host == "threads.com" or host.endswith(".threads.com")
+    )
+
+    if is_threads:
+        path = _threads_download(url, tmpdir)
+        if not path:
+            raise DownloadError(FAILED)
+        ready = _make_telegram_ready(path, tmpdir)
+        if os.path.getsize(ready) > HARD_LIMIT_BYTES:
+            smaller = _compress_to_limit(ready, tmpdir)
+            if not smaller:
+                raise DownloadError(TOO_BIG)
+            ready = smaller
+        return ready
 
     base_opts: dict[str, Any] = {
         "outtmpl": os.path.join(tmpdir, "%(id).80s.%(ext)s"),
