@@ -1,0 +1,15 @@
+name: Keep Render Bot Awake
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Render /healthz
+        run: |
+          curl -fsS --retry 2 --max-time 45 https://alaadin-video-bot.onrender.com/healthz
+          echo ""
