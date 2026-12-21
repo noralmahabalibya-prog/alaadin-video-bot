@@ -70,6 +70,12 @@ YOUTUBE_UNAVAILABLE = (
     "⚠️ تحميل فيديوهات يوتيوب غير متاح حالياً.\n"
     "المنصات المدعومة الآن: X (تويتر)، تيك توك، إنستغرام، وثريدز."
 )
+IG_STORY_NEEDS_LOGIN = (
+    "عذراً، تحميل ستوريات إنستغرام (Stories) غير متاح حالياً لأن إنستغرام يشترط تسجيل الدخول 😕\n"
+    "يمكنك تحميل الريلز (Reels) وفيديوهات المنشورات العامة من إنستغرام بشكل طبيعي."
+)
+NO_VIDEO_IN_POST = "هذا المنشور لا يحتوي على فيديو (صور فقط) 😕 أرسل رابط منشور يحتوي على فيديو."
+IG_RATE_LIMITED = "إنستغرام قيّد الطلبات مؤقتاً 😕 انتظر قليلاً ثم حاول مرة أخرى."
 
 # ---------------------------------------------------------------- URL handling
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -649,6 +655,164 @@ def _write_youtube_cookies(tmpdir: str) -> str | None:
     return cookie_path
 
 
+_IG_COOKIE_SECRET_FILES = ("/etc/secrets/instagram_cookies.txt",)
+
+
+def _write_instagram_cookies(tmpdir: str) -> str | None:
+    """Write optional Instagram cookies (env INSTAGRAM_COOKIES or Render Secret File) to tmpdir."""
+    import http.cookiejar
+
+    raw = os.environ.get("INSTAGRAM_COOKIES", "").strip()
+    source = "env"
+    if not raw:
+        for path in _IG_COOKIE_SECRET_FILES:
+            try:
+                if os.path.isfile(path):
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        raw = fh.read().strip()
+                    if raw:
+                        source = "secret_file"
+                        break
+            except OSError:
+                continue
+    if not raw:
+        return None
+
+    text, repaired = _normalize_youtube_cookies(raw)
+    if not text:
+        # Retry rebuild specifically for flattened instagram.com cookies
+        flat_rows = _rebuild_flattened_cookies(raw) if "instagram.com" in raw else []
+        if flat_rows:
+            text = "\n".join([_NETSCAPE_HEADER] + flat_rows) + "\n"
+            repaired = True
+    if not text:
+        log.warning("Instagram cookies: source=%s could not be parsed as Netscape cookies", source)
+        return None
+    cookie_path = os.path.join(tmpdir, "ig_cookies.txt")
+    fd = os.open(cookie_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    try:
+        jar = http.cookiejar.MozillaCookieJar(cookie_path)
+        jar.load(ignore_discard=True, ignore_expires=True)
+        entries = len(jar)
+        ig_entries = sum(1 for c in jar if "instagram.com" in (c.domain or ""))
+    except Exception as exc:
+        log.warning("Instagram cookies: source=%s failed to load (%s)", source, type(exc).__name__)
+        return None
+    log.info("Instagram cookies loaded: source=%s entries=%d ig_entries=%d repaired=%s",
+             source, entries, ig_entries, repaired)
+    if entries == 0:
+        return None
+    return cookie_path
+
+
+def _unwrap_ig_login_redirect(url: str) -> str:
+    """If Instagram redirected to /accounts/login/?next=..., recover the target Instagram URL."""
+    from urllib.parse import parse_qs, unquote
+
+    parts = urlsplit(url)
+    if not parts.path.startswith("/accounts/login"):
+        return url
+    qs = parse_qs(parts.query)
+    nxt = (qs.get("next") or [""])[0]
+    if not nxt:
+        return url
+    nxt = unquote(nxt)
+    if nxt.startswith("/"):
+        return f"https://www.instagram.com{nxt}"
+    nxt_host = (urlsplit(nxt).hostname or "").lower()
+    if nxt_host == "instagram.com" or nxt_host.endswith(".instagram.com"):
+        return nxt
+    return url
+
+
+def _resolve_instagram_url(url: str) -> str:
+    """Normalize mobile/share/instagr.am URLs so yt-dlp's Instagram extractor matches them."""
+    import urllib.request
+    from urllib.parse import urlunsplit
+
+    url = _unwrap_ig_login_redirect(url)
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+
+    # Follow /share/... or instagr.am redirects without downloading the page body.
+    if host == "instagr.am" or host.endswith(".instagr.am") or parts.path.startswith("/share/"):
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        opener = urllib.request.build_opener(_NoRedirect)
+        cur = url
+        for _ in range(5):
+            cur_host = (urlsplit(cur).hostname or "").lower()
+            if not (
+                cur_host == "instagram.com" or cur_host.endswith(".instagram.com")
+                or cur_host == "instagr.am" or cur_host.endswith(".instagr.am")
+            ):
+                break
+            req = urllib.request.Request(
+                cur,
+                method="HEAD",
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    ),
+                },
+            )
+            try:
+                with opener.open(req, timeout=10) as resp:
+                    loc = resp.headers.get("Location")
+            except urllib.error.HTTPError as exc:
+                loc = exc.headers.get("Location") if exc.headers else None
+            except Exception:
+                break
+            if not loc:
+                break
+            if loc.startswith("/"):
+                loc = f"https://www.instagram.com{loc}"
+            loc = _unwrap_ig_login_redirect(loc)
+            loc_host = (urlsplit(loc).hostname or "").lower()
+            if not (
+                loc_host == "instagram.com" or loc_host.endswith(".instagram.com")
+                or loc_host == "instagr.am" or loc_host.endswith(".instagr.am")
+            ):
+                break
+            cur = loc
+            if not urlsplit(cur).path.startswith("/share/") and loc_host != "instagr.am":
+                break
+        url = _unwrap_ig_login_redirect(cur)
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+
+    # yt-dlp's Instagram extractor only matches instagram.com and www.instagram.com (not m.instagram.com).
+    if host == "m.instagram.com":
+        url = urlunsplit((parts.scheme, "www.instagram.com", parts.path, parts.query, parts.fragment))
+    return url
+
+
+def _is_permanent_download_error(msg: str) -> str | None:
+    """Return a user-facing error message if retrying cannot help, or 'stop' to stop retrying."""
+    low = msg.lower()
+    if "there is no video in this post" in low or "no video could be found" in low:
+        return NO_VIDEO_IN_POST
+    if "http error 429" in low or "too many requests" in low or "rate-limit" in low:
+        return "rate_limit"
+    if (
+        "you need to log in" in low
+        or "this content is unreachable" in low
+        or "/accounts/login" in low
+        or "login required" in low
+        or "video #1 is unavailable" in low
+        or "is unavailable" in low
+        or "private video" in low
+        or "empty media response" in low
+    ):
+        return "stop"
+    return None
+
+
 class _YtdlpLog:
     """Forward yt-dlp warnings/errors to app logs (cookie contents redacted)."""
 
@@ -679,6 +843,10 @@ def download_video(url: str, tmpdir: str) -> str:
 
     host = (urlsplit(url).hostname or "").lower()
     is_tiktok = host == "tiktok.com" or host.endswith(".tiktok.com")
+    is_instagram = (
+        host == "instagram.com" or host.endswith(".instagram.com")
+        or host == "instagr.am" or host.endswith(".instagr.am")
+    )
     is_threads = (
         host == "threads.net" or host.endswith(".threads.net")
         or host == "threads.com" or host.endswith(".threads.com")
@@ -688,6 +856,16 @@ def download_video(url: str, tmpdir: str) -> str:
         or host == "youtu.be" or host.endswith(".youtu.be")
         or host == "youtube-nocookie.com" or host.endswith(".youtube-nocookie.com")
     )
+
+    ig_cookie_file: str | None = None
+    is_ig_story = False
+    if is_instagram:
+        url = _resolve_instagram_url(url)
+        is_ig_story = "/stories/" in (urlsplit(url).path or "").lower()
+        ig_cookie_file = _write_instagram_cookies(tmpdir)
+        if is_ig_story and not ig_cookie_file:
+            log.info("Instagram story rejected: no INSTAGRAM_COOKIES configured")
+            raise DownloadError(IG_STORY_NEEDS_LOGIN)
 
     if is_threads:
         path = _threads_download(url, tmpdir)
@@ -730,6 +908,9 @@ def download_video(url: str, tmpdir: str) -> str:
         "best[ext=mp4][height<=720][filesize<48M]/best[height<=720]/best[height<=480]/worst",
     ]
 
+    if is_instagram and ig_cookie_file:
+        base_opts["cookiefile"] = ig_cookie_file
+
     if is_youtube:
         deno_path = _find_deno_path()
         if deno_path:
@@ -763,6 +944,12 @@ def download_video(url: str, tmpdir: str) -> str:
                 (2, attempts[1], {"youtube": {"player_client": ["mediaconnect", "android_vr", "web_embedded"]}}),
                 (3, attempts[1], None),
             ]
+    elif is_instagram:
+        # Keep Instagram retries minimal so we don't trigger IP-level 429 rate limits on Render.
+        schedule = [
+            (0, attempts[0], None),
+            (1, attempts[1], None),
+        ]
     else:
         # TikTok intermittently answers 403 to datacenter IPs; retry a few times with a short pause.
         schedule = [
@@ -785,6 +972,7 @@ def download_video(url: str, tmpdir: str) -> str:
                     entries = [e for e in (info.get("entries") or []) if e]
                     info = entries[0] if entries else None
                 if not info:
+                    log.info("download failed: empty extract_info result for host=%s", host)
                     raise DownloadError(FAILED)
                 duration = info.get("duration") or 0
                 if duration and duration > MAX_DURATION_SEC:
@@ -800,12 +988,23 @@ def download_video(url: str, tmpdir: str) -> str:
             reason = " ".join(str(exc).split())[:180]
             log.info("download attempt %d failed: %s: %s", i + 1, type(exc).__name__, reason)
             for name in os.listdir(tmpdir):
-                if name == "yt_cookies.txt":
+                if name in ("yt_cookies.txt", "ig_cookies.txt"):
                     continue
                 try:
                     os.remove(os.path.join(tmpdir, name))
                 except OSError:
                     pass
+            perm = _is_permanent_download_error(str(exc))
+            if perm == NO_VIDEO_IN_POST:
+                raise DownloadError(NO_VIDEO_IN_POST)
+            if perm == "rate_limit":
+                if is_instagram:
+                    raise DownloadError(IG_RATE_LIMITED)
+                break
+            if perm == "stop":
+                if is_ig_story:
+                    raise DownloadError(IG_STORY_NEEDS_LOGIN)
+                break
 
     if not path and is_tiktok:
         path = _tiktok_fallback(url, tmpdir)
@@ -1234,6 +1433,8 @@ async def handle_update(update: dict[str, Any]) -> None:
             return
 
         if not await asyncio.to_thread(validate_url, url):
+            bad_host = (urlsplit(url).hostname or "").lower()
+            log.info("URL rejected by validate_url: host=%s", bad_host[:80])
             await send_text(client, chat_id, BAD_LINK, msg_id)
             return
 
@@ -1306,7 +1507,9 @@ async def handle_update(update: dict[str, Any]) -> None:
                             timeout=180,
                         )
                 if result is not None:
-                    await asyncio.to_thread(record_download, user_id, platform_of(url))
+                    plat = platform_of(url)
+                    log.info("download succeeded: platform=%s", plat)
+                    await asyncio.to_thread(record_download, user_id, plat)
                 else:
                     await send_text(client, chat_id, UPLOAD_FAILED, msg_id)
         finally:
