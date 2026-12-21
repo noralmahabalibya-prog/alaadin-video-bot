@@ -1,4 +1,4 @@
-"""Arabic Telegram video downloader bot (X, TikTok, Instagram, YouTube) - webhook mode for Render."""
+"""Arabic Telegram video downloader bot (X, TikTok, Instagram, Threads) - webhook mode for Render."""
 from __future__ import annotations
 
 import asyncio
@@ -48,13 +48,12 @@ WELCOME = (
     "• X (تويتر)\n"
     "• تيك توك (بدون علامة مائية)\n"
     "• إنستغرام\n"
-    "• ثريدز (Threads)\n"
-    "• يوتيوب\n\n"
+    "• ثريدز (Threads)\n\n"
     "طريقة الاستخدام سهلة جداً: فقط أرسل لي رابط أي فيديو وأنا أرجّعه لك هنا ✨"
 )
 HELP = WELCOME
-ASK_LINK = "أرسل لي رابط فيديو من فضلك 🙏\nمثال: https://x.com/... أو رابط تيك توك أو إنستغرام أو ثريدز أو يوتيوب."
-BAD_LINK = "عذراً، هذا الرابط غير مدعوم أو غير صالح 😕\nأرسل رابط فيديو من X أو تيك توك أو إنستغرام أو ثريدز أو يوتيوب."
+ASK_LINK = "أرسل لي رابط فيديو من فضلك 🙏\nمثال: https://x.com/... أو رابط تيك توك أو إنستغرام أو ثريدز."
+BAD_LINK = "عذراً، هذا الرابط غير مدعوم أو غير صالح 😕\nأرسل رابط فيديو من X أو تيك توك أو إنستغرام أو ثريدز."
 STATUS = "⏳ جاري تحميل الفيديو..."
 TOO_BIG = (
     "عذراً، حجم هذا الفيديو أكبر من حد تيليجرام للبوتات (50 ميغابايت) حتى بعد محاولة ضغطه 😕\n"
@@ -67,6 +66,10 @@ FAILED = (
 )
 BUSY_TIMEOUT = "التحميل أخذ وقتاً طويلاً وتم إيقافه 😕 حاول مرة أخرى بعد قليل."
 UPLOAD_FAILED = "تم تحميل الفيديو لكن فشل إرساله في تيليجرام 😕 حاول مرة أخرى بعد قليل."
+YOUTUBE_UNAVAILABLE = (
+    "⚠️ تحميل فيديوهات يوتيوب غير متاح حالياً.\n"
+    "المنصات المدعومة الآن: X (تويتر)، تيك توك، إنستغرام، وثريدز."
+)
 
 # ---------------------------------------------------------------- URL handling
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -957,6 +960,20 @@ def platform_of(url: str) -> str:
     return "Other"
 
 
+def is_youtube_url(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == d or host.endswith("." + d)
+               for d in ("youtube.com", "youtu.be", "youtube-nocookie.com"))
+
+
+def youtube_enabled() -> bool:
+    """YouTube downloads are only offered when a (residential) proxy is configured."""
+    return bool(os.environ.get("YOUTUBE_PROXY", "").strip())
+
+
 def is_admin(user_id: int | None) -> bool:
     return user_id is not None and user_id in ADMIN_IDS
 
@@ -1220,6 +1237,11 @@ async def handle_update(update: dict[str, Any]) -> None:
             await send_text(client, chat_id, BAD_LINK, msg_id)
             return
 
+        if is_youtube_url(url) and not youtube_enabled():
+            log.info("YouTube link rejected: no YOUTUBE_PROXY configured")
+            await send_text(client, chat_id, YOUTUBE_UNAVAILABLE, msg_id)
+            return
+
         channel = await asyncio.to_thread(current_channel)
         if channel and not is_admin(user_id) and user_id is not None:
             if not await is_subscribed(client, channel, user_id):
@@ -1364,90 +1386,3 @@ async def webhook(request: Request) -> JSONResponse:
         _background_tasks.add(task)
         task.add_done_callback(_background_tasks.discard)
     return JSONResponse({"ok": True})
-
-
-# ---------------------------------------------------------------- YouTube region diagnostic (read-only, no secrets exposed)
-def _yt_check_sync() -> dict[str, Any]:
-    import urllib.error
-    import urllib.request
-
-    out: dict[str, Any] = {}
-    try:
-        out["region"] = os.environ.get("RENDER_REGION", "") or "unknown"
-    except Exception:
-        pass
-    url = "https://www.youtube.com/watch?v=PHiNtAjjCNU"
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-        "Accept-Language": "en-US,en;q=0.9",
-    })
-    web: dict[str, Any] = {}
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            body = resp.read(3_000_000).decode("utf-8", "replace")
-            web["status"] = resp.status
-            web["has_player_response"] = "ytInitialPlayerResponse" in body
-    except urllib.error.HTTPError as exc:
-        web["status"] = exc.code
-        web["has_player_response"] = False
-    except Exception as exc:
-        web["status"] = None
-        web["error"] = f"{type(exc).__name__}: {' '.join(str(exc).split())}"[:180]
-    out["webpage"] = web
-
-    import yt_dlp
-    import http.cookiejar
-
-    yres: dict[str, Any] = {}
-    with tempfile.TemporaryDirectory() as tmpdir:
-        cookie_file = _write_youtube_cookies(tmpdir)
-        entries = 0
-        if cookie_file:
-            try:
-                jar = http.cookiejar.MozillaCookieJar(cookie_file)
-                jar.load(ignore_discard=True, ignore_expires=True)
-                entries = len(jar)
-            except Exception:
-                entries = 0
-        out["has_cookies"] = bool(cookie_file)
-        out["cookie_entries"] = entries
-
-        opts: dict[str, Any] = {"quiet": True, "no_warnings": True, "noprogress": True,
-                                "skip_download": True, "noplaylist": True, "socket_timeout": 20, "retries": 1}
-        deno_path = _find_deno_path()
-        if deno_path:
-            opts["js_runtimes"] = {"deno": {"path": deno_path}}
-        yt_proxy = os.environ.get("YOUTUBE_PROXY", "").strip()
-        if yt_proxy:
-            opts["proxy"] = yt_proxy
-        opts["remote_components"] = ["ejs:github"]
-        if cookie_file:
-            opts["cookiefile"] = cookie_file
-            opts["extractor_args"] = {"youtube": {"player_client": ["web", "web_safari"]}}
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-            if info and info.get("_type") == "playlist":
-                entries_list = [e for e in (info.get("entries") or []) if e]
-                info = entries_list[0] if entries_list else None
-            fmts = (info or {}).get("formats") or []
-            yres["ok"] = bool(info and info.get("id"))
-            if yres["ok"]:
-                yres["title"] = str(info.get("title", ""))[:80]
-            yres["formats_count"] = len(fmts)
-            yres["video_formats"] = sum(1 for f in fmts if f.get("vcodec") not in (None, "none"))
-            yres["audio_formats"] = sum(1 for f in fmts if f.get("acodec") not in (None, "none"))
-        except Exception as exc:
-            yres["ok"] = False
-            yres["formats_count"] = 0
-            msg = " ".join(str(exc).split())
-            if cookie_file:
-                msg = msg.replace(cookie_file, "<cookiefile>")
-            yres["error"] = msg[:180]
-    out["yt_dlp"] = yres
-    return out
-
-
-@app.get("/yt-check")
-async def yt_check() -> dict[str, Any]:
-    return await asyncio.to_thread(_yt_check_sync)
