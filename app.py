@@ -304,64 +304,248 @@ def _compress_to_limit(path: str, tmpdir: str) -> str | None:
     return None
 
 
+_TT_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+# Hosts that public TikTok download services (or their redirects) serve video files from.
+_TT_MAX_SOURCE_BYTES = 150 * MB  # skip huge HD sources; Telegram caps uploads at 50 MB anyway
+_TT_MEDIA_SUFFIXES = (
+    "tiktok.com", "tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com",
+    "tiktokv.com", "tiktokv.us", "ibytedtos.com", "byteoversea.com",
+    "tikwm.com", "tikmate.app", "tikmate.cc", "nowmvideo.com",
+    "tikcdn.io", "ssstik.io",
+)
+
+
+def _tt_err(exc: Exception) -> str:
+    import urllib.error
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTPError {exc.code}"
+    return type(exc).__name__
+
+
+def _tt_host_ok(url: str) -> bool:
+    """https only, host on the media allowlist, and resolves only to public IPs (SSRF guard)."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme.lower() != "https" or parts.username or parts.password:
+        return False
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host or not any(host == s or host.endswith("." + s) for s in _TT_MEDIA_SUFFIXES):
+        return False
+    try:
+        infos = socket.getaddrinfo(host, port or 443)
+    except socket.gaierror:
+        return False
+    return bool(infos) and all(_is_public_ip(i[4][0]) for i in infos)
+
+
+class _TTSafeRedirect(__import__("urllib.request", fromlist=["request"]).HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        if not _tt_host_ok(newurl):
+            raise __import__("urllib.error", fromlist=["error"]).URLError("redirect to disallowed host")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _tt_open(url: str, data: bytes | None = None, headers: dict[str, str] | None = None,
+             timeout: int = 30):
+    import urllib.request
+    hdrs = {"User-Agent": _TT_BROWSER_UA, "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9"}
+    if headers:
+        hdrs.update(headers)
+    opener = urllib.request.build_opener(_TTSafeRedirect)
+    return opener.open(urllib.request.Request(url, data=data, headers=hdrs), timeout=timeout)
+
+
+def _tt_read_limited(resp, limit: int = 4 * MB) -> bytes:
+    buf = bytearray()
+    while True:
+        chunk = resp.read(64 * 1024)
+        if not chunk:
+            break
+        buf += chunk
+        if len(buf) > limit:
+            raise OSError("response too large")
+    return bytes(buf)
+
+
+def _tt_fetch_json(url: str, data: bytes | None = None, headers: dict[str, str] | None = None) -> Any:
+    with _tt_open(url, data=data, headers=headers, timeout=30) as resp:
+        return json.loads(_tt_read_limited(resp).decode("utf-8", "replace"))
+
+
+def _tt_save_media(link: str, out: str, referer: str | None = None) -> bool:
+    """Stream a media URL to disk (bounded), then confirm it is an MP4."""
+    if link.startswith("//"):
+        link = "https:" + link
+    if not _tt_host_ok(link):
+        log.info("tiktok fallback: skipped media link on disallowed host=%s",
+                 (urlsplit(link).hostname or "")[:60])
+        return False
+    headers = {"Referer": referer} if referer else None
+    try:
+        with _tt_open(link, headers=headers, timeout=90) as resp, open(out, "wb") as fh:
+            try:
+                declared = int(resp.headers.get("Content-Length") or 0)
+            except ValueError:
+                declared = 0
+            if declared > _TT_MAX_SOURCE_BYTES:
+                raise OSError("source too large")
+            total = 0
+            limit = _TT_MAX_SOURCE_BYTES
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise OSError("too large")
+                fh.write(chunk)
+        if os.path.getsize(out) > 10 * 1024:
+            with open(out, "rb") as fh:
+                head = fh.read(12)
+            if head[4:8] == b"ftyp":
+                return True
+            log.info("tiktok fallback: media link did not return an MP4")
+    except Exception as exc:
+        log.info("tiktok fallback download failed: %s", _tt_err(exc))
+    try:
+        os.remove(out)
+    except OSError:
+        pass
+    return False
+
+
+def _tt_abs_tikwm(link: str) -> str:
+    return "https://www.tikwm.com" + link if link.startswith("/") else link
+
+
+def _tt_from_tikwm(url: str, tmpdir: str) -> str | None:
+    import urllib.parse
+    form = urllib.parse.urlencode({"url": url, "hd": "1"}).encode()
+    hdr_json = {"Accept": "application/json, text/javascript, */*; q=0.01",
+                "Referer": "https://www.tikwm.com/", "Origin": "https://www.tikwm.com"}
+    data = None
+    # POST first, then GET (tikwm accepts both).
+    for attempt, (endpoint, body) in enumerate((
+        ("https://www.tikwm.com/api/", form),
+        ("https://www.tikwm.com/api/?" + urllib.parse.urlencode({"url": url, "hd": "1"}), None),
+    )):
+        try:
+            h = dict(hdr_json)
+            if body is not None:
+                h["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+            data = _tt_fetch_json(endpoint, data=body, headers=h)
+            break
+        except Exception as exc:
+            log.info("tiktok fallback tikwm %s failed: %s", "POST" if attempt == 0 else "GET", _tt_err(exc))
+    if not isinstance(data, dict):
+        return None
+    if data.get("code") != 0 or not isinstance(data.get("data"), dict):
+        log.info("tiktok fallback tikwm returned code=%s msg=%s", data.get("code"), str(data.get("msg"))[:80])
+        return None
+    d = data["data"]
+    if d.get("images"):
+        return None  # photo slideshow, not a video
+    out = os.path.join(tmpdir, "tiktok_fallback.mp4")
+    # play is normally H.264; hdplay is often HEVC, so try it second.
+    for key in ("play", "hdplay", "wmplay"):
+        link = d.get(key)
+        if isinstance(link, str) and link and _tt_save_media(_tt_abs_tikwm(link), out, "https://www.tikwm.com/"):
+            return out
+    return None
+
+
+def _tt_from_tikmate(url: str, tmpdir: str) -> str | None:
+    import urllib.parse
+    form = urllib.parse.urlencode({"url": url}).encode()
+    try:
+        data = _tt_fetch_json(
+            "https://api.tikmate.app/api/lookup", data=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                     "Referer": "https://tikmate.app/", "Origin": "https://tikmate.app"},
+        )
+    except Exception as exc:
+        log.info("tiktok fallback tikmate lookup failed: %s", _tt_err(exc))
+        return None
+    if not isinstance(data, dict) or not data.get("success"):
+        return None
+    vid = str(data.get("id") or "")
+    if not vid.isdigit():
+        return None
+    out = os.path.join(tmpdir, "tiktok_fallback.mp4")
+    # Normal token first: the HD variant can be very large.
+    for key in ("token", "hd_token"):
+        tok = data.get(key)
+        if not isinstance(tok, str) or not tok or not re.fullmatch(r"[A-Za-z0-9_\-]{8,2000}", tok):
+            continue
+        link = f"https://tikmate.app/download/{tok}/{vid}.mp4"
+        if _tt_save_media(link, out, "https://tikmate.app/"):
+            return out
+    return None
+
+
+def _tt_from_ssstik(url: str, tmpdir: str) -> str | None:
+    import html as html_mod
+    import urllib.parse
+    form = urllib.parse.urlencode({"id": url, "locale": "en", "tt": "0"}).encode()
+    try:
+        with _tt_open(
+            "https://ssstik.io/abc?url=dl", data=form, timeout=30,
+            headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                     "HX-Request": "true", "HX-Trigger": "_gcaptcha_pt",
+                     "HX-Current-URL": "https://ssstik.io/en",
+                     "Referer": "https://ssstik.io/", "Origin": "https://ssstik.io"},
+        ) as resp:
+            page = _tt_read_limited(resp).decode("utf-8", "replace")
+    except Exception as exc:
+        log.info("tiktok fallback ssstik failed: %s", _tt_err(exc))
+        return None
+    links: list[str] = []
+    for m in re.finditer(r"<a\b[^>]*>", page, re.IGNORECASE):
+        tag = m.group(0)
+        if "without_watermark" not in tag or "music" in tag:
+            continue
+        hm = re.search(r'href="([^"]+)"', tag)
+        if not hm:
+            continue
+        link = html_mod.unescape(hm.group(1))
+        # Prefer the standard (H.264) no-watermark file over the HD one.
+        if "without_watermark_hd" in tag:
+            links.append(link)
+        else:
+            links.insert(0, link)
+    out = os.path.join(tmpdir, "tiktok_fallback.mp4")
+    for link in links[:3]:
+        if _tt_save_media(link, out, "https://ssstik.io/"):
+            return out
+    return None
+
+
 def _tiktok_fallback(url: str, tmpdir: str) -> str | None:
     """Fallback when TikTok blocks yt-dlp (HTTP 403 from datacenter IPs).
 
-    Uses the public tikwm API, whose "play"/"hdplay" links are watermark-free.
+    Tries public no-watermark download services in order: tikwm, tikmate, ssstik.
     Only used for TikTok links that already passed validate_url().
     """
-    import urllib.parse
-    import urllib.request
-
-    try:
-        api = "https://www.tikwm.com/api/?" + urllib.parse.urlencode({"url": url, "hd": "1"})
-        req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
-        if data.get("code") != 0 or not isinstance(data.get("data"), dict):
-            return None
-        d = data["data"]
-        if d.get("images"):
-            return None  # photo slideshow, not a video
-        candidates = [d.get("play"), d.get("hdplay")]  # play is normally H.264; hdplay is often HEVC
-        for link in candidates:
-            if not link:
-                continue
-            if link.startswith("/"):
-                link = "https://www.tikwm.com" + link
-            host = (urlsplit(link).hostname or "").lower()
-            if not host or not (host.endswith(".tiktok.com") or "tiktokcdn" in host
-                                or host == "tikwm.com" or host.endswith(".tikwm.com")):
-                continue
-            try:
-                infos = socket.getaddrinfo(host, None)
-                if not all(_is_public_ip(i[4][0]) for i in infos):
-                    continue
-            except socket.gaierror:
-                continue
-            out = os.path.join(tmpdir, "tiktok_fallback.mp4")
-            try:
-                req = urllib.request.Request(link, headers={"User-Agent": "Mozilla/5.0",
-                                                            "Referer": "https://www.tiktok.com/"})
-                with urllib.request.urlopen(req, timeout=90) as resp, open(out, "wb") as fh:
-                    total = 0
-                    while True:
-                        chunk = resp.read(256 * 1024)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        if total > 200 * MB:
-                            raise OSError("too large")
-                        fh.write(chunk)
-                if os.path.getsize(out) > 10 * 1024:
-                    log.info("tiktok fallback succeeded")
-                    return out
-            except Exception as exc:
-                log.info("tiktok fallback download failed: %s", type(exc).__name__)
+    host = (urlsplit(url).hostname or "").lower()
+    if not (host == "tiktok.com" or host.endswith(".tiktok.com")):
         return None
-    except Exception as exc:
-        log.info("tiktok fallback error: %s", type(exc).__name__)
-        return None
+    for name, fn in (("tikwm", _tt_from_tikwm), ("tikmate", _tt_from_tikmate), ("ssstik", _tt_from_ssstik)):
+        try:
+            path = fn(url, tmpdir)
+        except Exception as exc:
+            log.info("tiktok fallback %s error: %s", name, _tt_err(exc))
+            path = None
+        if path:
+            log.info("tiktok fallback succeeded via %s", name)
+            return path
+        log.info("tiktok fallback %s did not return a video", name)
+    return None
 
 
 def _threads_download(url: str, tmpdir: str) -> str | None:
